@@ -1,0 +1,26 @@
+sudo: required
+services:
+  - docker
+
+#docker build - tag the image - provide the dockerfile to build  and the context to build it in.
+before_install:
+  - docker build -t denzik10/complex-react-test -f ./client/Dockerfile.dev ./client
+
+# Primary Test Running section  --coverage is used to generate a coverage report for the tests and exit without interactivity waiting for user input.
+script:
+- docker run -e CI=true denzik10/complex-react-test npm test -- --coverage
+
+after_success:
+  - docker build -t denzik10/multi-client ./client
+  - docker build -t denzik10/multi-nginx ./nginx
+  - docker build -t denzik10/multi-server ./server
+  - docker build -t denzik10/multi-worker ./worker
+  
+  #Log into Docker Hub
+  - echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+
+  # Take the Images and Push to Docker Hub
+  - docker push denzik10/multi-client
+  - docker push denzik10/multi-nginx
+  - docker push denzik10/multi-server
+  - docker push denzik10/multi-worker
