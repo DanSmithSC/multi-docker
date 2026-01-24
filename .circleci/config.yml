@@ -60,7 +60,7 @@ jobs:
       - run:
           name: Login to Docker Hub
           command: |
-            echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+            echo "${DOCKER_PASSWORD}" | docker login -u "${DOCKER_USERNAME}" --password-stdin
       
       # Push all images to Docker Hub
       - run:
@@ -70,6 +70,70 @@ jobs:
             docker push denzik10/multi-nginx
             docker push denzik10/multi-server
             docker push denzik10/multi-worker
+
+  deploy-to-elasticbeanstalk:
+    # Use Docker executor
+    docker:
+      - image: cimg/base:stable
+
+    steps:
+      - checkout
+      
+      # Install Python and pip for EB CLI
+      - run:
+          name: Install Python and pip
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y python3 python3-pip
+      
+      # Install AWS EB CLI
+      - run:
+          name: Install AWS EB CLI
+          command: |
+            pip3 install --upgrade pip
+            pip3 install awsebcli --upgrade --user
+            export PATH=$HOME/.local/bin:$PATH
+      
+      # Configure AWS credentials
+      - run:
+          name: Configure AWS credentials
+          command: |
+            # Configure AWS credentials for EB CLI
+            # EB CLI uses the profile specified in .elasticbeanstalk/config.yml (eb-cli)
+            mkdir -p ~/.aws
+            printf "[default]\naws_access_key_id = %s\naws_secret_access_key = %s\n[eb-cli]\naws_access_key_id = %s\naws_secret_access_key = %s\n" \
+              "$AWS_ACCESS_KEY" "$AWS_SECRET_KEY" \
+              "$AWS_ACCESS_KEY" "$AWS_SECRET_KEY" > ~/.aws/credentials
+            printf "[default]\nregion = %s\n[profile eb-cli]\nregion = %s\n" \
+              "${AWS_DEFAULT_REGION:-us-east-1}" "${AWS_DEFAULT_REGION:-us-east-1}" > ~/.aws/config
+      
+      # Initialize EB CLI (if needed)
+      - run:
+          name: Initialize EB CLI (if needed)
+          command: |
+            export PATH=$HOME/.local/bin:$PATH
+            # Check if .elasticbeanstalk/config.yml exists, if not initialize
+            if [ ! -f .elasticbeanstalk/config.yml ]; then
+              echo "EB not initialized. Initializing now..."
+              # Initialize EB non-interactively with Docker platform
+              # Uses environment variables: AWS_DEFAULT_REGION and EB_APPLICATION_NAME (optional)
+              eb init \
+                --platform "Docker running on 64bit Amazon Linux 2" \
+                --region "${AWS_DEFAULT_REGION:-us-east-1}" \
+                --application-name "multi-docker" \
+                --no-verify-ssl \
+                --no-interactive || echo "Warning: EB init failed. Make sure to run 'eb init' locally and commit .elasticbeanstalk directory."
+            else
+              echo "EB already initialized."
+            fi
+      
+      # Deploy to AWS Elastic Beanstalk
+      - run:
+          name: Deploy to AWS Elastic Beanstalk
+          command: |
+            export PATH=$HOME/.local/bin:$PATH
+            # EB CLI will use the eb-cli profile configured above
+            eb deploy Multi-docker-env
 
 # Orchestrate jobs using workflows
 # See: https://circleci.com/docs/guides/orchestrate/workflows/ & https://circleci.com/docs/reference/configuration-reference/#workflows
@@ -82,3 +146,12 @@ workflows:
       - build-and-push-images:
           requires:
             - build-and-test-client-app
+
+      # Deploy to AWS Elastic Beanstalk only on main branch, after pushing images
+      - deploy-to-elasticbeanstalk:
+          requires:
+            - build-and-push-images
+          filters:
+            branches:
+              only:
+                - main
