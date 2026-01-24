@@ -1,0 +1,157 @@
+# Use the latest 2.1 version of CircleCI pipeline process engine.
+# See: https://circleci.com/docs/reference/configuration-reference
+version: 2.1
+
+# Define executors for reuse across jobs
+# See: https://circleci.com/docs/reference/configuration-reference/#executors
+executors:
+  node-executor:
+    docker:
+      - image: cimg/node:20.10
+
+# Define a job to be invoked later in a workflow.
+# See: https://circleci.com/docs/guides/orchestrate/jobs-steps/#jobs-overview & https://circleci.com/docs/reference/configuration-reference/#jobs
+jobs:
+  build-and-test-client-app:
+    # Use Docker executor with Docker-in-Docker support
+    docker:
+      - image: cimg/base:stable
+
+    # Add steps to the job
+    # See: https://circleci.com/docs/guides/orchestrate/jobs-steps/#steps-overview & https://circleci.com/docs/reference/configuration-reference/#steps
+    steps:
+      # Checkout the code as the first step.
+      - checkout
+      
+      # Setup Docker-in-Docker to enable Docker builds
+      - setup_remote_docker
+      
+      # Build the Docker image (equivalent to before_install in Travis)
+      - run:
+          name: Build Docker image
+          command: docker build -t denzik10/complex-react-test -f ./client/Dockerfile.dev ./client
+      
+      # Run tests (equivalent to script in Travis)
+      - run:
+          name: Run tests
+          command: docker run -e CI=true denzik10/complex-react-test npm test -- --coverage
+
+  build-and-push-images:
+    # Use Docker executor with Docker-in-Docker support
+    docker:
+      - image: cimg/base:stable
+
+    steps:
+      - checkout
+      
+      # Setup Docker-in-Docker to enable Docker builds
+      - setup_remote_docker
+      
+      # Build all production Docker images (equivalent to after_success in Travis)
+      - run:
+          name: Build production images
+          command: |
+            docker build -t denzik10/multi-client ./client
+            docker build -t denzik10/multi-nginx ./nginx
+            docker build -t denzik10/multi-server ./server
+            docker build -t denzik10/multi-worker ./worker
+      
+      # Log into Docker Hub
+      - run:
+          name: Login to Docker Hub
+          command: |
+            echo "${DOCKER_PASSWORD}" | docker login -u "${DOCKER_USERNAME}" --password-stdin
+      
+      # Push all images to Docker Hub
+      - run:
+          name: Push images to Docker Hub
+          command: |
+            docker push denzik10/multi-client
+            docker push denzik10/multi-nginx
+            docker push denzik10/multi-server
+            docker push denzik10/multi-worker
+
+  deploy-to-elasticbeanstalk:
+    # Use Docker executor
+    docker:
+      - image: cimg/base:stable
+
+    steps:
+      - checkout
+      
+      # Install Python and pip for EB CLI
+      - run:
+          name: Install Python and pip
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y python3 python3-pip
+      
+      # Install AWS EB CLI
+      - run:
+          name: Install AWS EB CLI
+          command: |
+            pip3 install --upgrade pip
+            pip3 install awsebcli --upgrade --user
+            export PATH=$HOME/.local/bin:$PATH
+      
+      # Configure AWS credentials
+      - run:
+          name: Configure AWS credentials
+          command: |
+            # Configure AWS credentials for EB CLI
+            # EB CLI uses the profile specified in .elasticbeanstalk/config.yml (eb-cli)
+            mkdir -p ~/.aws
+            printf "[default]\naws_access_key_id = %s\naws_secret_access_key = %s\n[eb-cli]\naws_access_key_id = %s\naws_secret_access_key = %s\n" \
+              "$AWS_ACCESS_KEY" "$AWS_SECRET_KEY" \
+              "$AWS_ACCESS_KEY" "$AWS_SECRET_KEY" > ~/.aws/credentials
+            printf "[default]\nregion = %s\n[profile eb-cli]\nregion = %s\n" \
+              "${AWS_DEFAULT_REGION:-us-east-1}" "${AWS_DEFAULT_REGION:-us-east-1}" > ~/.aws/config
+      
+      # Initialize EB CLI (if needed)
+      - run:
+          name: Initialize EB CLI (if needed)
+          command: |
+            export PATH=$HOME/.local/bin:$PATH
+            # Check if .elasticbeanstalk/config.yml exists, if not initialize
+            if [ ! -f .elasticbeanstalk/config.yml ]; then
+              echo "EB not initialized. Initializing now..."
+              # Initialize EB non-interactively with Docker platform
+              # Uses environment variables: AWS_DEFAULT_REGION and EB_APPLICATION_NAME (optional)
+              eb init \
+                --platform "Docker running on 64bit Amazon Linux 2" \
+                --region "${AWS_DEFAULT_REGION:-us-east-1}" \
+                --application-name "multi-docker" \
+                --no-verify-ssl \
+                --no-interactive || echo "Warning: EB init failed. Make sure to run 'eb init' locally and commit .elasticbeanstalk directory."
+            else
+              echo "EB already initialized."
+            fi
+      
+      # Deploy to AWS Elastic Beanstalk
+      - run:
+          name: Deploy to AWS Elastic Beanstalk
+          command: |
+            export PATH=$HOME/.local/bin:$PATH
+            # EB CLI will use the eb-cli profile configured above
+            eb deploy Multi-docker-env
+
+# Orchestrate jobs using workflows
+# See: https://circleci.com/docs/guides/orchestrate/workflows/ & https://circleci.com/docs/reference/configuration-reference/#workflows
+workflows:
+  build_test_and_push:
+    jobs:
+      # Run build and test on all branches
+      - build-and-test-client-app
+      # Build and push images to Docker Hub only after tests pass
+      - build-and-push-images:
+          requires:
+            - build-and-test-client-app
+
+      # Deploy to AWS Elastic Beanstalk only on main branch, after pushing images
+      - deploy-to-elasticbeanstalk:
+          requires:
+            - build-and-push-images
+          filters:
+            branches:
+              only:
+                - main
